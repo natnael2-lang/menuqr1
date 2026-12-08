@@ -1,0 +1,91 @@
+rules_version = '2';
+
+// Sign-in no longer uses Firebase Auth. All privileged reads and writes go through the
+// Next.js API routes (firebase-admin, which bypasses these rules) after the JWT session is
+// verified. The browser can only do what is public: read approved restaurants and menus,
+// and bump the anonymous usage counters.
+//
+// The "accounts" collection (password hashes) has no rule, so the browser cannot touch it.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Finder usage counters: a counter may start at 0 or 1, and later grow by at most 1 per write.
+    function counterStart(field) {
+      return request.resource.data.get(field, 0) in [0, 1];
+    }
+
+    function counterStep(field) {
+      return request.resource.data.get(field, 0)
+        in [resource.data.get(field, 0), resource.data.get(field, 0) + 1];
+    }
+
+    // username -> uid lookup, used by the public menu pages.
+    match /usernames/{name} {
+      allow get: if true;
+    }
+
+    match /restaurants/{uid} {
+      allow get: if resource.data.status == 'approved';
+      allow list: if resource.data.status == 'approved';
+
+      match /menu/{itemId} {
+        allow read: if true;
+      }
+
+      // Scan counters. Anyone opening a menu may add exactly +1 to a counter.
+      // Reading them goes through the admin API.
+      match /scans/{scanId} {
+        allow create: if get(/databases/$(database)/documents/restaurants/$(uid)).data.status == 'approved'
+          && request.resource.data.keys().hasOnly(['label', 'scans', 'lastAt'])
+          && request.resource.data.scans == 1
+          && request.resource.data.label is string
+          && request.resource.data.label.size() <= 40
+          && request.resource.data.lastAt is number;
+
+        allow update: if get(/databases/$(database)/documents/restaurants/$(uid)).data.status == 'approved'
+          && request.resource.data.keys().hasOnly(['label', 'scans', 'lastAt'])
+          && request.resource.data.scans == resource.data.scans + 1
+          && request.resource.data.label == resource.data.label
+          && request.resource.data.lastAt is number;
+      }
+    }
+
+    // Lets the public "Find food" page read dishes across every restaurant in one query.
+    match /{path=**}/menu/{itemId} {
+      allow read: if true;
+    }
+
+    // Public food photos. They were readable by any signed-in user; they are now public to read.
+    // Writing goes through the admin API.
+    match /foodLibrary/{id} {
+      allow read: if true;
+    }
+
+    match /foodImages/{id} {
+      allow read: if true;
+    }
+
+    // Daily usage counters written by the public finder app.
+    match /finderStats/{day} {
+      allow create: if day.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && request.resource.data.keys().hasOnly([
+          'day', 'lastAt', 'visits', 'visitors', 'nearby', 'searches', 'menus', 'directions', 'calls'
+        ])
+        && request.resource.data.day == day
+        && request.resource.data.lastAt is number
+        && counterStart('visits') && counterStart('visitors') && counterStart('nearby')
+        && counterStart('searches') && counterStart('menus')
+        && counterStart('directions') && counterStart('calls');
+
+      allow update: if request.resource.data.keys().hasOnly([
+          'day', 'lastAt', 'visits', 'visitors', 'nearby', 'searches', 'menus', 'directions', 'calls'
+        ])
+        && request.resource.data.day == resource.data.day
+        && request.resource.data.lastAt is number
+        && counterStep('visits') && counterStep('visitors') && counterStep('nearby')
+        && counterStep('searches') && counterStep('menus')
+        && counterStep('directions') && counterStep('calls');
+    }
+  }
+}
